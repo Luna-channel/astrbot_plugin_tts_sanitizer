@@ -1,10 +1,11 @@
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
-from astrbot.api import logger
-from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.api import logger, AstrBotConfig
 import asyncio
 import re
 from typing import Optional, Dict, Any
+
+PLUGIN_VERSION = "1.0.2"
 
 # 内置默认值（与 _conf_schema.json 保持一致）
 DEFAULT_REMOVE_PATTERNS = [
@@ -28,7 +29,7 @@ DEFAULT_REPLACEMENTS = ["233|哈哈哈", "666|厉害", "999|很棒", "555|呜呜
 
 
 @register(
-    "tts_sanitizer", "柯尔", "TTS文本过滤插件 - 透明包装TTS Provider，不修改消息链", "1.0.1"
+    "tts_sanitizer", "柯尔", "TTS文本过滤插件 - 透明包装TTS Provider，不修改消息链", PLUGIN_VERSION
 )
 class TTSSanitizerPlugin(Star):
     def __init__(self, context: Context, config: Optional[AstrBotConfig] = None):
@@ -39,6 +40,9 @@ class TTSSanitizerPlugin(Star):
         else:
             self.config = self._get_default_config()
 
+        self._terminated = False
+        self._hook_registered = False
+        self._config_signature = None
         self._compile_patterns()
         # 记录已包装的 provider，用于卸载时恢复
         self._wrapped_providers: list = []
@@ -59,7 +63,7 @@ class TTSSanitizerPlugin(Star):
     async def initialize(self):
         """异步插件初始化方法"""
         logger.info(
-            f"TTS文本过滤插件 v1.0.1 已启动 - 最大字数: {self.config.get('max_length', 200)}"
+            f"TTS文本过滤插件 v{PLUGIN_VERSION} 已启动 - 最大字数: {self.config.get('max_length', 200)}"
         )
         logger.info(
             f"当前配置: 启用={self.config.get('enabled', True)}, 调试模式={self.config.get('debug_mode', False)}"
@@ -67,6 +71,9 @@ class TTSSanitizerPlugin(Star):
         logger.info(
             "📢 工作模式: 透明包装 TTS Provider，不修改消息链，不产生额外消息"
         )
+        # 覆盖热安装/热重载场景（此时 on_astrbot_loaded 不会再次触发）
+        self._wrap_all_providers()
+        self._register_provider_change_hook()
 
     # =========================================================================
     # 核心：TTS Provider 包装
@@ -80,15 +87,22 @@ class TTSSanitizerPlugin(Star):
         self._register_provider_change_hook()
 
     def _register_provider_change_hook(self):
-        """注册 Provider 变更钩子，当 Provider 重载时自动重新包装"""
+        """注册 Provider 变更钩子，当 Provider 重载或切换时自动重新包装"""
+        if self._hook_registered:
+            return
         try:
             from astrbot.core.provider.entities import ProviderType
             pm = self.context.provider_manager
+
             def _on_provider_change(provider_id: str, provider_type, umo):
+                if self._terminated:
+                    return
                 if provider_type == ProviderType.TEXT_TO_SPEECH:
                     logger.info(f"TTS过滤: 检测到 TTS Provider 变更({provider_id})，重新包装...")
                     self._wrap_all_providers()
+
             pm.register_provider_change_hook(_on_provider_change)
+            self._hook_registered = True
             logger.info("TTS过滤: 已注册 Provider 变更钩子")
         except Exception as e:
             logger.warning(f"TTS过滤: 注册 Provider 变更钩子失败: {e}")
@@ -133,12 +147,12 @@ class TTSSanitizerPlugin(Star):
             if not plugin.config.get('enabled', True) or not text:
                 return await original_get_audio(text)
 
-            # 超过最大朗读字数则跳过（返回空，TTS Provider 自行处理）
+            # 超过最大朗读字数则跳过（直接返回空路径，避免向 TTS 接口发送无效请求）
             max_len = plugin.config.get('max_length', 200)
             if max_len > 0 and len(text) > max_len:
                 if debug_mode:
                     logger.info(f"🚫 TTS过滤: 文本 {len(text)} 字超过限制 {max_len}，跳过朗读")
-                return await original_get_audio("")
+                return ""
 
             filtered = plugin.filter_text(text)
 
@@ -146,7 +160,7 @@ class TTSSanitizerPlugin(Star):
                 logger.info(f"🔧 TTS过滤: '{text[:30]}...' → '{filtered[:30]}...'")
 
             if not filtered.strip():
-                return await original_get_audio("")
+                return ""
 
             return await original_get_audio(filtered)
 
@@ -228,6 +242,13 @@ class TTSSanitizerPlugin(Star):
     # 过滤逻辑（保持不变）
     # =========================================================================
 
+    def _get_config_signature(self):
+        """生成需要编译的配置项签名，用于检测 WebUI 热更新"""
+        patterns = tuple(self.config.get("remove_patterns", DEFAULT_REMOVE_PATTERNS))
+        count = self.config.get("max_repeat_count", 2)
+        replacements = tuple(self.config.get("replacement_words", DEFAULT_REPLACEMENTS))
+        return (patterns, count, replacements)
+
     def _compile_patterns(self):
         """编译正则表达式和解析替换配置"""
         try:
@@ -235,14 +256,15 @@ class TTSSanitizerPlugin(Star):
             patterns = self.config.get("remove_patterns", DEFAULT_REMOVE_PATTERNS)
             self.remove_regex = [re.compile(p) for p in patterns]
 
-            # 编译重复字符压缩（0=关闭）
+            # 编译重复字符压缩（0=关闭，跳过数字与英文字母以防误伤年份/金额/单词）
             count = self.config.get("max_repeat_count", 2)
             if count > 0:
-                self.repeat_regex = re.compile(f"(.)\\1{{{count},}}")
+                self.repeat_regex = re.compile(f"([^\\da-zA-Z])\\1{{{count},}}")
             else:
                 self.repeat_regex = None
 
             self.replacements = self._parse_replacements()
+            self._config_signature = self._get_config_signature()
 
         except Exception as e:
             logger.warning(f"编译配置失败: {e}")
@@ -270,6 +292,9 @@ class TTSSanitizerPlugin(Star):
 
     def filter_text(self, text: str) -> str:
         """过滤文本"""
+        if self._get_config_signature() != self._config_signature:
+            self._compile_patterns()
+
         max_processing_length = self.config.get("max_processing_length", 10000)
         if not text or len(text) > max_processing_length:
             return ""
@@ -358,6 +383,7 @@ class TTSSanitizerPlugin(Star):
 
         yield event.plain_result(result)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("tts_filter_stats")
     async def show_stats(self, event: AstrMessageEvent):
         """显示插件状态和配置信息"""
@@ -366,7 +392,7 @@ class TTSSanitizerPlugin(Star):
         wrapped_count = len(self._wrapped_providers)
         repeat_count = self.config.get("max_repeat_count", 2)
 
-        result = f"""📊 TTS过滤插件状态 v1.0.1
+        result = f"""📊 TTS过滤插件状态 v{PLUGIN_VERSION}
 
 🔧 状态:
 • 启用: {"✅" if self.config.get("enabled", True) else "❌"}
@@ -384,6 +410,7 @@ class TTSSanitizerPlugin(Star):
 
         yield event.plain_result(result)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("tts_filter_reload")
     async def reload_config(self, event: AstrMessageEvent):
         """重新加载配置并重新包装 Provider"""
@@ -399,5 +426,6 @@ class TTSSanitizerPlugin(Star):
 
     async def terminate(self):
         """插件销毁时恢复所有 TTS Provider"""
+        self._terminated = True
         self._unwrap_all_providers()
         logger.info("TTS过滤插件已停止，所有 TTS Provider 已恢复原始状态")
